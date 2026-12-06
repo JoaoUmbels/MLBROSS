@@ -1,0 +1,88 @@
+What 4.2 asks for
+One notebook: MLXX_NB1_MAIN.ipynb (ours: ML20_NB1_MAIN.ipynb), worth 12 of the 20 points (data preparation 3, feature engineering and selection 4, modelling, tuning and evaluation 5).
+What goes in it: cleaning, feature engineering, feature selection, model comparison, hyperparameter tuning and evaluation.
+The main rule: every decision must trace back to a finding in the "Findings and decisions for NB1" tables of NB0. In the markdown, say which finding you are applying.
+What it must not do: no data leakage. Anything that learns a number from the data (imputation values, caps by quantile, encodings, scalers) is fitted on the training fold only.
+How it runs: it reads learn.csv and predict.csv from its own folder with relative paths, and it's delivered fully run with all outputs. If tuning takes too long, only that part may be commented out before the final run, leaving the code and a note with how long it took and what it found.
+Format: the markdown is the report. For each section: explain what you're doing, show the code, then interpret the result.
+Required feature: seat_vintage_ratio = total_seats / acft_year. It must stay in the final model and be justified in the feature engineering section (see Person 4 for what NB0 found).
+Grades are individual. Each of you has to be able to explain any part at the presentation, not just your own.
+NB9 must reproduce the final model from NB1, so every preparation step is written as a reusable function or sklearn transformer (no manual one-off edits).
+
+What NB0 told us (the rules that shape the whole notebook)
+1. learn and predict are a random split of 2008-2023 (year distributions differ by less than 1 pp, missing rates match). So: plain stratified K-fold is the right validation (no temporal split), and ev_year is safe to use. SEED = 5 everywhere.
+2. Two kinds of cleaning steps, and they are treated differently:
+   Deterministic rules (no number is learned): upper-casing, 0 -> NaN, x100 altimeter fix, out-of-range -> NaN, flags, ratios. They are applied to learn and predict in the same function, before the CV, and cannot leak.
+   Fitted steps (a number is learned): imputation values, caps by quantile, target/frequency encoding, scaling, top-N makes. They live inside the Pipeline and are fitted on the training fold only.
+3. A lot of "missing" is informative, so flags are created BEFORE imputing: apt_elev_missing, ev_hour_missing, wx_obs_missing, wind_missing, vis_sm_missing, acft_year_missing, eng_power_missing, make_is_rare. Feature selection decides which ones stay.
+4. Two pipeline variants are needed: (a) native-NaN for boosting and trees (NaN left as is), (b) imputed + scaled + encoded for linear models, kNN and SVM.
+5. Target balance is about 17% fatal, so accuracy is useless: metric is F1 of class 1, with class weights and a threshold chosen on out-of-fold predictions (never on the test fold itself).
+6. Open questions to settle early as a group (write the answer in the notebook): is seat_vintage_ratio (section 5.2.1 of the PDF) really required, are vis_sm values above 10 a special code, how to treat the 793 rows with wind_dir_deg = 0 and speed > 0, whether to divide the 54 altimeter values in 2,800-3,200 by 100, and how to impute acft_year (missing ~100% in 2008-2010).
+
+The 5 parts
+
+The 40 features are the same 4 groups as in NB0, so each group gets one person for preparation. Models are split across people so that nobody only does cleaning. A fifth person owns the overall pipeline and puts the notebook together.
+
+Person 1: Setup, global pipeline, feature selection, final evaluation and merging the notebook
+Shared setup cell (do this on day 1, because everyone else needs it): imports, SEED = 5, loading the data, X/y split, validation scheme (StratifiedKFold, plus a stratified holdout if wanted), an evaluate(model) helper (F1 of class 1, precision, recall, confusion matrix), an out-of-fold threshold search function, and the library versions (needed for NB9).
+Global preparation: drop ev_country (always USA), wx_temp_c (exact conversion of wx_temp) and gust_ind (inverted, replaced by gust_present from Person 3); duplicates; one function clean_all(df) that chains the deterministic rules of Persons 2 to 5 and is used on learn and predict alike.
+Two pipeline variants (native-NaN and imputed + scaled), built by joining the transformers of Persons 2 to 5 in one ColumnTransformer.
+Redundancy: use the NB0 correlation findings (temp vs dew point 0.66, wind vs gust 0.53, vis vs ceiling 0.48, and the "aircraft complexity" block: retractable, num_eng, eng_power, total_seats, fuel_injected). Decide with VIF or regularisation what to drop for linear models.
+Baseline: a dummy model and a simple model, so we know what to beat.
+Feature selection: filter methods, permutation importance or embedded selection, check the missing flags one by one, and compare F1 with and without selection.
+Final evaluation: one table comparing every model from everyone, choice of the final model and threshold, error analysis, feature importances and what makes accidents more severe (the Guild wants to understand this too: IMC, night, low ceiling, off-airport, phase, retractable gear).
+Person 1 also merges all the parts into the final notebook, and keeps the table "decision -> NB0 finding -> where it is implemented".
+
+Person 2: When and where, plus gradient boosting models
+Columns: ev_year, ev_month, ev_dow, ev_hour, light_cond, apt_dist, apt_elev.
+Preparation:
+ev_hour is in UTC, not local time (NB0 section 3). Do not build "local night" from it. Cyclical sin/cos is still fine as a time-of-day feature. Add ev_hour_missing (19 rows, 68% fatal).
+light_cond is the real darkness measure and a strong predictor (DAYL 15.5%, NITE 29.6%, NDRK 55.7%). Keep NDRK separate from NITE and NBRT, keep NaN/NR as an explicit category. Any "night" feature comes from light_cond, not from ev_hour.
+apt_dist: zero is a mix of real on-airport rows and a disguised missing code. Build airport_status with three levels (on_airport: dist = 0 and elev present; off_airport: dist > 0; no_airport_recorded: dist = 0 and elev NaN). Set apt_dist > 100 miles to NaN and use log1p.
+apt_elev: add apt_elev_missing before imputing (21.7% fatal if missing vs 14.6%), set values above 10,000 ft to NaN (the 33,333), keep the small negative values.
+Features: cyclical month plus a winter indicator (Oct-Jan 19-22% vs Jun-Sep 15-16%). ev_dow is weak, test it in feature selection. ev_year is safe (random split), but weak.
+Models: gradient boosting (XGBoost, LightGBM, CatBoost or HistGradientBoosting), with tuning. They handle NaN natively, so they use the native-NaN variant.
+
+Person 3: Weather (the second heaviest preparation), plus tree models
+Columns: wx_cond_basic, sky_cond_ceil, sky_cond_nonceil, sky_ceil_ht, vis_sm, wx_temp, wx_temp_c, wx_dew_pt, wind_dir_deg, wind_vel_kts, gust_ind, gust_kts, altimeter.
+Preparation (all deterministic, same function for learn and predict):
+Zeros that are missing values: altimeter = 0, wx_temp = 0 and wx_dew_pt = 0 become NaN. Build wx_obs_missing (any of the three; 1,874 rows, ~6.4% fatal) and check its link with ev_year (23% of rows in 2008, about 4% from 2015) and with apt_elev_missing.
+Impossible values: altimeter 2,800-3,200 divided by 100 (confirm), any other altimeter outside 28-31 becomes NaN; wx_temp outside [-40, 130] F becomes NaN; wx_dew_pt above 130 becomes NaN; the 39 rows with dew point more than 5 F above temperature become NaN.
+Wind: wind_dir_deg = 0 with wind_vel_kts NaN becomes NaN (keep 0 only when speed is 0); wind_missing flag; test both options for the 793 suspicious rows; wind_vel_kts above 100 and gust_kts of 200 or more become NaN.
+Gusts: drop gust_ind (practically inverted, no signal) and build gust_present = gust_kts > 0.
+Ceiling: split sky_ceil_ht into has_ceiling (from sky_cond_ceil and height > 0) and the real height (NaN when there is no ceiling); the 96 BKN/OVC rows with height 0 and the 21 NONE rows with height > 0 become NaN; cap the height at 20,000 ft. Keep UNK and NaN as separate categories in sky_cond_ceil and sky_cond_nonceil, group the very rare codes.
+Visibility: vis_sm_missing flag (4.3%, fatal 8.6%), values above 100 become NaN, test whether values above 10 are a special code.
+Keep wx_cond_basic (IMC 60.1% vs VMC 14.8%) together with vis_sm and the ceiling: NB0 showed it is not a function of them (nearest station). Keep Unk and NaN as explicit categories.
+Features: temp_dew_spread = wx_temp - wx_dew_pt (only where both are valid), has_ceiling, low_ceiling bins, vis_sm bins. altimeter, wind_vel_kts and gust_kts have almost no signal: low priority in feature selection.
+Models: Random Forest, Extra Trees and a decision tree, with tuning.
+
+Person 4: Aircraft and engine (the heaviest part), plus encoding experiments
+Columns: acft_category, homebuilt, fixed_retractable, acft_make, ifr_equipped_cert, num_eng, total_seats, acft_year, eng_type, carb_fuel_injection, eng_power.
+Cleaning:
+Upper-case acft_category and homebuilt (about 25% of rows are lowercase, same in predict); categories with fewer than 30 rows go to OTHER.
+eng_type: group the rare codes (HR, GTFN, LR, ELEC, NONE, UNK) into OTHER. num_eng: keep 0 (gliders and balloons), cap at 3+.
+carb_fuel_injection: the NaN is structural. Use NOT_APPLICABLE for turbine, electric and no-engine rows and UNKNOWN for missing piston rows; do not impute.
+acft_make (2,914 raw values, 13% of predict rows have a make never seen in learn): normalise the text (norm_make from NB0), keep the top 30-50 makes plus OTHER, add make_is_rare, and compare the encodings in experiments (frequency, smoothed target encoding INSIDE the CV, one-hot of top-N with handle_unknown = ignore). The encoding must handle unseen makes.
+eng_power: 0 becomes NaN (171 rows). Split into eng_power_hp (REC, TP, TS, ELEC) and eng_thrust_lbs (TF, TJ) instead of one column with mixed units; log or winsorise; eng_power_missing flag. If imputing, use the median per eng_type learned on the training fold.
+total_seats: 0 becomes NaN; the 168 rows above 100 seats are airliners (158 are far_part 121, 0.6% fatal) but some values are typos (8,300): add is_large_aircraft (above 20 seats) and cap or NaN above a plausible maximum (e.g. 600).
+acft_year: 0, below 1900 and above ev_year + 1 become NaN. Its missingness (40%) is a time effect (about 100% in 2008-2010, 3% from 2014), so acft_year_missing is safe because learn and predict have the same years. Build acft_age = ev_year - acft_year and decide the imputation consciously.
+Required feature seat_vintage_ratio = total_seats / acft_year: build it AFTER the cleaning above, with one explicit rule (NaN when either input is NaN, never inf), the same in learn and predict. NB0 found it is NaN in about 45% of rows and almost perfectly correlated with total_seats (r ~ 1), so the "vintage" part adds almost nothing. Justify it honestly in the markdown, keep it in the final model, and in linear models drop or regularise total_seats so the two do not fight (collinearity).
+Models: no model family of their own, because the preparation is the biggest job. Instead, run the encoding experiments for acft_make and the imputation experiments for acft_year / eng_power.
+
+Person 5: Pilot and flight, interactions between groups, plus linear models
+Columns: far_part, type_fly, flt_plan_filed, second_pilot, pilot_age, pilot_sex, pilot_med_certf, phase.
+Preparation: group rare categories, fix case (second_pilot N/n), handle impossible pilot ages (NaN), and decide what to do with the 16% missing pilot_sex (own category or indicator). Use the findings of your NB0 part (rare categories, ages, pilot_sex missingness) as the reason for each rule.
+Phase of flight: group the phases sensibly, since it is probably one of the strongest signals. NB0 already showed phase is linked to the airport variables: Landing, Takeoff and Taxi are mostly on-airport (apt_dist = 0 with elevation present), Enroute and Maneuvering are mostly off-airport.
+Interactions between groups (the ones from NB0, built with the cleaned columns of the other persons):
+IMC x flight plan x ifr_equipped_cert (IMC is 60% fatal, ifr_equipped_cert alone is weak: 19% vs 17%, so the interaction is where it matters)
+night x phase (night from light_cond, NDRK is 55.7%, not from ev_hour which is UTC)
+agricultural flights (AAPL) x far_part 137 x make
+Also test is_airline = far_part 121 (airliners have 0.6% fatal), and the cross with homebuilt and retractable gear.
+Models: regularised logistic regression and, optionally, kNN or SVM. They use the imputed + scaled variant. Linear models are where explicit interactions matter most.
+
+Suggested order of work
+Day 1: Person 1 publishes the setup cell, clean_all skeleton and the evaluate function. Everybody settles the open questions of point 6 above.
+Preparation phase: Persons 2 to 5 each deliver their transformer (code + markdown), tested on learn.csv and predict.csv, with a list of the flags they create.
+Assembly: Person 1 joins everything into the two pipeline variants and runs the baseline.
+Modelling phase: Persons 2, 3 and 5 train and tune their model families on the same pipeline; Person 4 runs the encoding and imputation experiments.
+Closing: Person 1 does feature selection, final evaluation and the merge.
